@@ -1,5 +1,6 @@
 ﻿using System;
 using UnityEngine;
+using Unity.MLAgents;
 using PenaltyKick.Bots;
 
 public enum KickResult { Goal, Save, Miss }
@@ -18,6 +19,14 @@ public class PenaltyEnv : MonoBehaviour
     public float maxSecondsAfterKick = 3f;   // 발사 후 이 시간 안에 판정이 안 나면 Miss
     public float preKickSafetySeconds = 5f;  // 발사 전 안전장치 (보통은 1.6초 킥 제한이 먼저 끝냄)
 
+    [Header("리얼리즘 물리 옵션 (realism_env=1)")]
+    [Tooltip("켜면 FIFA 공기역학(2차 항력 + 3D 마그누스 양력)과 5-서브스텝 1:1 인체 스윕 판정을 사용")]
+    public bool realismEnv = false;
+    public GoalieAgent goalieRef;
+    public const float FifaBallMass = 0.43f;
+    public const float DragFactor = 0.0062f;
+    public const float MagnusFactor = 0.00195f;
+
     // 결과, 골라인 통과 지점(골대 기준 좌표), 걸린 시간
     public event Action<KickResult, Vector3, float> EpisodeEnded;
 
@@ -35,6 +44,12 @@ public class PenaltyEnv : MonoBehaviour
     public bool Kicked => KickTime >= 0f;
     public float Now => timer;                            // 같은 시계 (다이브 시각 기록용)
     public bool KeeperTouched { get; private set; }       // 이번 판에 공이 키퍼에 닿았는지 (Save, 또는 밖으로 가던 공 → Miss)
+    public bool RealismEnabled { get; private set; }
+    public float LastLaunchSpeedKmh { get; private set; }
+    public float LastLaunchSpinRpm { get; private set; }
+    public Vector3 LastHitLocal { get; private set; }
+    public KickResult LastResult { get; private set; }
+    public int EpisodeCount { get; private set; }
 
     // 월드 좌표 ↔ 골대 기준 좌표 (x: 골라인까지 거리, y: 높이, z: 좌우)
     public Vector3 ToGoal(Vector3 world) => goalCenter.InverseTransformPoint(world);
@@ -53,14 +68,53 @@ public class PenaltyEnv : MonoBehaviour
         GoalLineHit = null;
         GroundTouchedAfterKick = false;
         FrameTouchedAfterKick = false;
+        RealismEnabled = Academy.IsInitialized
+            ? Academy.Instance.EnvironmentParameters.GetWithDefault("realism_env", realismEnv ? 1f : 0f) > 0.5f
+            : realismEnv;
+        if (RealismEnabled)
+        {
+            ball.mass = FifaBallMass;
+            ball.linearDamping = 0f;
+            ball.angularDamping = 0.08f;
+            ball.maxAngularVelocity = 80f;
+        }
+        if (goalieRef == null && transform.parent != null)
+            goalieRef = transform.parent.GetComponentInChildren<GoalieAgent>();
         running = true;
     }
 
     void FixedUpdate()
     {
         if (!running) return;
+        if (RealismEnabled && Kicked)
+        {
+            Vector3 v = ball.linearVelocity;
+            float speed = v.magnitude;
+            if (speed > 0.1f)
+            {
+                Vector3 drag = -DragFactor * speed * v;
+                Vector3 magnus = MagnusFactor * Vector3.Cross(ball.angularVelocity, v);
+                ball.AddForce(drag + magnus, ForceMode.Force);
+            }
+        }
         timer += Time.fixedDeltaTime;
         Vector3 local = ToGoal(ball.position);
+
+        // realism_env=1: 5-서브스텝 연속 스윕 인체 메쉬 판정 (고속 슛 터널링 0%, 유령 선방 0%)
+        if (RealismEnabled && Kicked && goalieRef != null &&
+            goalieRef.TrySweptBodyIntercept(prevLocal, local, ballRadius, out Vector3 contactLocal))
+        {
+            KeeperTouched = true;
+            if (GoalLinePredict.Cross(new Vec3(prevLocal.x, prevLocal.y, prevLocal.z),
+                                      new Vec3(prevVelLocal.x, prevVelLocal.y, prevVelLocal.z), out float py, out float pz)
+                && !GoalLinePredict.Inside(py, pz))
+            {
+                End(KickResult.Miss, new Vector3(0f, py, pz));
+                return;
+            }
+            End(KickResult.Save, contactLocal);
+            return;
+        }
 
         if (prevLocal.x < 0f && local.x >= 0f)          // 이번 스텝에 골라인을 넘음
         {
@@ -113,6 +167,8 @@ public class PenaltyEnv : MonoBehaviour
     {
         if (!running || Kicked) return;
         KickTime = timer;
+        LastLaunchSpeedKmh = ball.linearVelocity.magnitude * 3.6f;
+        LastLaunchSpinRpm = ball.angularVelocity.magnitude * 60f / (2f * Mathf.PI);
         BallLaunched?.Invoke();
     }
 
@@ -127,6 +183,9 @@ public class PenaltyEnv : MonoBehaviour
     void End(KickResult r, Vector3 hitLocal)
     {
         running = false;
+        LastResult = r;
+        LastHitLocal = hitLocal;
+        EpisodeCount++;
         EpisodeEnded?.Invoke(r, hitLocal, timer);
     }
 }

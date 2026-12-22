@@ -50,9 +50,21 @@ public class ShooterAgent : Agent
     public float LastActualShotY { get; private set; }   // 오차를 더한 실제 목표 (기록용)
     public float LastActualShotZ { get; private set; }
 
-    // 슈터가 보는 키퍼 정보: BotSpec.ShooterKeeperDelaySteps(6) 스텝 = 0.24초 전 값 (키퍼와 같음)
+    // realism_env=1 확장 행동 (Continuous 8: [5]=독립 페인트 각도, [6]=사이드스핀, [7]=탑스핀)
+    const int ActFeintYaw = 5;
+    const int ActSideSpin = 6;
+    const int ActTopSpin = 7;
+    const float MaxFeintYawDeg = 45f;
+    const float MaxSideSpinRad = 22f;
+    const float MaxTopSpinRad = 14f;
+    float feintYawDeg;
+    float lockedSideSpinRad;
+    float lockedTopSpinRad;
+
+    // 슈터가 보는 키퍼 정보: 기본 6스텝(0.24초), realism_env=1에서는 4스텝(0.16초, 인간 시각 반응 지연)
     struct KeeperSeen { public float z, vz; public bool dived; }
     readonly DelayQueue<KeeperSeen> keeperDelay = new DelayQueue<KeeperSeen>(BotSpec.ShooterKeeperDelaySteps);
+    readonly DelayQueue<KeeperSeen> keeperDelayRealism = new DelayQueue<KeeperSeen>(4);
     bool needKeeperQueueReset = true;
 
     public override void Initialize()
@@ -84,6 +96,9 @@ public class ShooterAgent : Agent
         velLocal = Vector3.zero;
         prevDist = -1f;
         timedOut = false;
+        feintYawDeg = 0f;
+        lockedSideSpinRad = 0f;
+        lockedTopSpinRad = 0f;
         IgnoreBallCollision();
         needKeeperQueueReset = true;        // 키퍼 배치가 끝난 뒤 첫 결정에서 지연 큐를 채움
 
@@ -116,8 +131,9 @@ public class ShooterAgent : Agent
             vz = goalieAgent != null ? goalieAgent.VelLocal.z : 0f,
             dived = goalieAgent != null && goalieAgent.HasDived,
         };
-        if (needKeeperQueueReset) { keeperDelay.Reset(keeperNow); needKeeperQueueReset = false; }
-        KeeperSeen keeper = keeperDelay.Push(keeperNow);                         // 결정마다 한 번 → 0.24초 전 값
+        var q = env.RealismEnabled ? keeperDelayRealism : keeperDelay;
+        if (needKeeperQueueReset) { q.Reset(keeperNow); needKeeperQueueReset = false; }
+        KeeperSeen keeper = q.Push(keeperNow);
         sensor.AddObservation(self.x / 11f);
         sensor.AddObservation(self.z / 11f);
         sensor.AddObservation(velLocal.x / BotSpec.ShooterMaxRunSpeed);
@@ -154,9 +170,22 @@ public class ShooterAgent : Agent
             : a[ShooterAct.AimZ];
 
         bool wasApproaching = kick.MovementAllowed;
+        if (env.RealismEnabled && a.Length > ActFeintYaw)
+            feintYawDeg = Mathf.Clamp(a[ActFeintYaw], -1f, 1f) * MaxFeintYawDeg;
+        else
+            feintYawDeg = 0f;
+
         var phase = kick.Update(dist, a[ShooterAct.AimY], aimZ, a[ShooterAct.Power]);
         if (wasApproaching && (phase == KickPhase.Locked || phase == KickPhase.FireNow))
+        {
+            lockedSideSpinRad = (env.RealismEnabled && a.Length > ActSideSpin)
+                ? Mathf.Clamp(a[ActSideSpin], -1f, 1f) * MaxSideSpinRad
+                : 0f;
+            lockedTopSpinRad = (env.RealismEnabled && a.Length > ActTopSpin)
+                ? Mathf.Clamp(a[ActTopSpin], -1f, 1f) * MaxTopSpinRad
+                : 0f;
             RecordAimChoice();                                                  // 킥 확정 순간 한 번만
+        }
 
         velLocal = kick.MovementAllowed
             ? new Vector3(ActionScale.ActToRunSpeed(a[ShooterAct.MoveX]), 0f, ActionScale.ActToRunSpeed(a[ShooterAct.MoveZ]))
@@ -172,6 +201,8 @@ public class ShooterAgent : Agent
             LastActualShotZ = shotZ;
             var shot = ShotLaunch.Solve(ball.ToVec3(), shotY, shotZ, speed);
             env.ball.linearVelocity = env.goalCenter.TransformDirection(shot.Velocity.ToVector3());
+            if (env.RealismEnabled && (Mathf.Abs(lockedSideSpinRad) > 1e-3f || Mathf.Abs(lockedTopSpinRad) > 1e-3f))
+                env.ball.angularVelocity = env.goalCenter.TransformDirection(new Vector3(0f, lockedSideSpinRad, lockedTopSpinRad));
             env.NotifyKick();
         }
         else if (phase == KickPhase.TimedOut)
@@ -221,10 +252,16 @@ public class ShooterAgent : Agent
             stats.Add("Aim/AwayFromKeeper", Mathf.Sign(z) != Mathf.Sign(keeperZ) ? 1f : 0f);   // 키퍼 반대쪽을 고른 비율
     }
 
-    // 물리 스텝마다: 정한 속도로 이동, 몸 방향 = 움직이는 방향 (팀 결정)
+    // 물리 스텝마다: 정한 속도로 이동, realism_env=1이면 독립 상체 페인트 각도를 반영
     void FixedUpdate()
     {
-        if (velLocal.sqrMagnitude > 1e-6f) Face(velLocal);
+        if (velLocal.sqrMagnitude > 1e-6f)
+        {
+            Vector3 faceDir = env.RealismEnabled
+                ? Quaternion.Euler(0f, feintYawDeg, 0f) * velLocal
+                : velLocal;
+            Face(faceDir);
+        }
         transform.position += env.goalCenter.TransformDirection(velLocal) * Time.fixedDeltaTime;
     }
 

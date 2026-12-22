@@ -36,6 +36,7 @@ from mlagents.trainers.settings import NetworkSettings
 
 ROOT = Path(__file__).resolve().parent
 EXE_PATH = ROOT / "Builds" / "TeamPenaltyEnv.exe"
+REALISM_EXE_PATH = ROOT / "Builds" / "TeamPenaltyRealismEnv.exe"
 
 
 class _PolicyExportAdapter:
@@ -89,32 +90,38 @@ def infer_action_tuple(actor: SimpleActor, obs_np: np.ndarray) -> ActionTuple:
     return action.to_action_tuple(clip=actor.action_model.clip_action)
 
 
-def solve_prd_nash(
+def solve_rm_plus_nash(
     payoff_row: np.ndarray,
     payoff_col: np.ndarray,
-    iters: int = 3000,
-    dt: float = 0.02,
-    gamma: float = 1e-3,
+    iters: int = 20000,
+    burn_in: int = 2000,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    """Regret Matching+ (Tammelin, 2014) time-averaged Nash solver for 2-player zero-sum meta-games."""
     m, n = payoff_row.shape
     p = np.ones(m, dtype=np.float64) / m
     q = np.ones(n, dtype=np.float64) / n
     if m == 1 and n == 1:
         return p, q
 
-    def project_simplex_floor(v: np.ndarray, floor: float) -> np.ndarray:
-        v = np.maximum(v, floor)
-        return v / v.sum()
+    reg_p = np.zeros(m, dtype=np.float64)
+    reg_q = np.zeros(n, dtype=np.float64)
+    sum_p = np.zeros(m, dtype=np.float64)
+    sum_q = np.zeros(n, dtype=np.float64)
 
-    for _ in range(iters):
+    for t in range(1, iters + 1):
         u_p = payoff_row @ q
         u_q = p @ payoff_col
-        dp = p * (u_p - float(p @ u_p))
-        dq = q * (u_q - float(q @ u_q))
-        p = project_simplex_floor(p + dt * dp, gamma / m)
-        q = project_simplex_floor(q + dt * dq, gamma / n)
+        reg_p = np.maximum(0.0, reg_p + (u_p - float(p @ u_p)))
+        reg_q = np.maximum(0.0, reg_q + (u_q - float(q @ u_q)))
+        sp = reg_p.sum()
+        sq = reg_q.sum()
+        p = reg_p / sp if sp > 1e-12 else np.ones(m, dtype=np.float64) / m
+        q = reg_q / sq if sq > 1e-12 else np.ones(n, dtype=np.float64) / n
+        if t > burn_in:
+            sum_p += p
+            sum_q += q
 
-    return p / p.sum(), q / q.sum()
+    return sum_p / sum_p.sum(), sum_q / sum_q.sum()
 
 
 def evaluate_matchup(
@@ -407,9 +414,11 @@ def main():
     parser.add_argument("--run-id", default="PSRO_team_v1")
     parser.add_argument("--iterations", type=int, default=6)
     parser.add_argument("--oracle-steps", type=int, default=200000)
+    parser.add_argument("--keeper-oracle-steps", type=int, default=0, help="Keeper BR steps per iter (0 = same as --oracle-steps)")
     parser.add_argument("--eval-episodes", type=int, default=200)
     parser.add_argument("--approach-reward", type=float, default=0.1)
     parser.add_argument("--reserved-dive", type=float, default=1.0)
+    parser.add_argument("--realism", action="store_true", help="Enable realism_env=1 (1:1 swept mesh, 3D Magnus, hybrid goalie, independent feint)")
     parser.add_argument("--seed", type=int, default=20261222)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--entropy-coef", type=float, default=0.005)
@@ -428,10 +437,12 @@ def main():
     stats_ch = StatsSideChannel()
     env_ch.set_float_parameter("approach_reward", args.approach_reward)
     env_ch.set_float_parameter("reserved_dive", args.reserved_dive)
+    env_ch.set_float_parameter("realism_env", 1.0 if args.realism else 0.0)
     env_ch.set_float_parameter("bot_progress", 0.0)
 
+    exe = REALISM_EXE_PATH if args.realism else EXE_PATH
     env = UnityEnvironment(
-        file_name=str(EXE_PATH),
+        file_name=str(exe),
         no_graphics=True,
         side_channels=[eng_ch, env_ch, stats_ch],
         base_port=random.randint(5200, 5900),
@@ -476,13 +487,14 @@ def main():
                             target_episodes=args.eval_episodes,
                         )
                     c = cache[(i, j)]
-                    M_s[i, j] = c["shooter_payoff"]
-                    M_k[i, j] = c["keeper_payoff"]
+                    # Use pure zero-sum match outcome (2*goal_rate - 1) for meta-Nash so shaping reward cannot bias equilibrium
+                    M_s[i, j] = 2.0 * c["goal_rate"] - 1.0
+                    M_k[i, j] = -M_s[i, j]
                     G_mat[i, j] = c["goal_rate"]
                     S_mat[i, j] = c["save_rate"]
                     M_mat[i, j] = c["miss_rate"]
 
-            sigma_s, sigma_k = solve_prd_nash(M_s, M_k)
+            sigma_s, sigma_k = solve_rm_plus_nash(M_s, M_k)
             nash_val_s = float(sigma_s @ M_s @ sigma_k)
             nash_val_k = float(sigma_s @ M_k @ sigma_k)
             nash_goal = float(sigma_s @ G_mat @ sigma_k)
@@ -527,10 +539,11 @@ def main():
                 lr=args.lr, entropy_coef=args.entropy_coef,
             )
 
-            print(f"  -> Training BR Goalie_{it+1} ({args.oracle_steps} steps) vs Shooter mixture {iter_rec['sigma_shooter']}...", flush=True)
+            k_steps = args.keeper_oracle_steps if args.keeper_oracle_steps > 0 else args.oracle_steps
+            print(f"  -> Training BR Goalie_{it+1} ({k_steps} steps) vs Shooter mixture {iter_rec['sigma_shooter']}...", flush=True)
             br_keeper, k_train_stats = train_best_response_ppo(
                 env, stats_ch, k_bname, s_bname, k_spec, shooter_pool, sigma_s,
-                keeper_pool[best_k_idx], total_steps=args.oracle_steps, seed=args.seed + it * 100 + 2,
+                keeper_pool[best_k_idx], total_steps=k_steps, seed=args.seed + it * 100 + 2,
                 lr=args.lr, entropy_coef=args.entropy_coef,
             )
 
