@@ -1,0 +1,74 @@
+# Stage 2 (B): self-play after the realism/balance fix (#35): shot noise, dive reach, shooter-side keeper delay.
+# Shooter (team 0) vs Goalie (team 1). Both Behavior Type = Default; Shooter needs Discrete Branches 1, Branch 0 Size 2.
+# Starts from s1B_shooter and s1B_goalie (both 3.0M, trained with #35) via init_path. Keep this file ASCII only.
+# init_path: active for the FIRST run only. Comment both init_path lines out before any --resume.
+# Run: mlagents-learn config/selfplay_s2B.yaml --run-id=s2B_selfplay --seed=1
+# Steps restart at 0 in this run (init_path does not carry the step count); max_steps 3M = 3M self-play steps each (s2A collapsed at ~2.5M; watch Outcome).
+behaviors:
+  Shooter:
+    init_path: C:/rl/penalty-kick-rl/results/s1B_shooter/Shooter/checkpoint.pt   # stage 1 shooter (B), 3.0M
+    trainer_type: ppo
+    hyperparameters:
+      batch_size: 1024
+      buffer_size: 10240
+      learning_rate: 3.0e-4
+      learning_rate_schedule: constant   # long self-play run; keep step size
+      beta: 5.0e-3
+      beta_schedule: constant            # keep exploration for mixed strategies
+      epsilon: 0.2
+      lambd: 0.95
+      num_epoch: 3
+    network_settings:
+      normalize: true
+      hidden_units: 256                  # must match stage 1 (init_path)
+      num_layers: 2
+    reward_signals:
+      extrinsic:
+        gamma: 0.99
+        strength: 1.0
+    max_steps: 3000000                   # self-play steps only (starts at 0)
+    time_horizon: 64
+    summary_freq: 10000
+    checkpoint_interval: 50000
+    keep_checkpoints: 100
+    self_play:
+      save_steps: 50000                  # snapshot every 50k trainer steps
+      team_change: 200000                # learning team switches every 200k trainer steps
+      swap_steps: 10000                  # 1v1: team_change / 20 swaps
+      window: 15                         # opponents sampled from last 15 snapshots
+      play_against_latest_model_ratio: 0.5
+  Goalie:
+    init_path: C:/rl/penalty-kick-rl/results/s1B_goalie/Goalie/checkpoint.pt    # stage 1 goalie (B), 3.0M
+    trainer_type: ppo
+    hyperparameters:
+      batch_size: 1024
+      buffer_size: 10240
+      learning_rate: 3.0e-4
+      learning_rate_schedule: constant   # long self-play run; keep step size
+      beta: 5.0e-3
+      beta_schedule: constant            # keep exploration for mixed strategies
+      epsilon: 0.2
+      lambd: 0.95
+      num_epoch: 3
+    network_settings:
+      normalize: true
+      hidden_units: 256                  # must match stage 1 (init_path)
+      num_layers: 2
+    reward_signals:
+      extrinsic:
+        gamma: 0.99
+        strength: 1.0
+    max_steps: 3000000                   # self-play steps only (starts at 0)
+    time_horizon: 64
+    summary_freq: 10000
+    checkpoint_interval: 50000
+    keep_checkpoints: 100
+    self_play:
+      save_steps: 50000                  # snapshot every 50k trainer steps
+      team_change: 200000                # learning team switches every 200k trainer steps
+      swap_steps: 10000                  # 1v1: team_change / 20 swaps
+      window: 15                         # opponents sampled from last 15 snapshots
+      play_against_latest_model_ratio: 0.5
+
+environment_parameters:
+  approach_reward: 0.1             # same as stage 1 (shooter, until kick lock; final reward stays +-1)

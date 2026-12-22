@@ -1,0 +1,4 @@
+bin/
+obj/
+# 루트 .gitignore의 *.csproj 무시를 이 도구에서만 풂
+!*.csproj

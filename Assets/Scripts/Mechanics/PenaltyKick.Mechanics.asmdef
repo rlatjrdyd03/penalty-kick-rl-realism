@@ -1,0 +1,16 @@
+{
+    "name": "PenaltyKick.Mechanics",
+    "rootNamespace": "PenaltyKick.Mechanics",
+    "references": [
+        "PenaltyKick.Bots"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": true
+}

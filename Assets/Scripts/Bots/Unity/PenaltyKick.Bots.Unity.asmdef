@@ -1,0 +1,17 @@
+{
+    "name": "PenaltyKick.Bots.Unity",
+    "rootNamespace": "PenaltyKick.Bots.UnityBridge",
+    "references": [
+        "PenaltyKick.Bots",
+        "Unity.ML-Agents"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
